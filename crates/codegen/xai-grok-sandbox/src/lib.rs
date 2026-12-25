@@ -1192,3 +1192,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&workspace);
     }
 }
+
+
+#[cfg(test)]
+mod strict_apply_tests {
+    use super::*;
+
+    #[test]
+    fn off_profile_remains_an_explicit_no_sandbox_choice() {
+        let mut manager = SandboxManager::new(ProfileName::Off, Path::new("."));
+        assert!(manager.apply(Path::new(".")).is_ok());
+        assert!(!manager.is_applied());
+    }
+
+    #[cfg(not(all(feature = "enforce", unix)))]
+    #[test]
+    fn requested_profile_is_rejected_without_an_enforcement_backend() {
+        let mut manager = SandboxManager::new(ProfileName::ReadOnly, Path::new("."));
+        let error = manager.apply(Path::new(".")).expect_err(
+            "a requested sandbox must not silently degrade to an unsandboxed process",
+        );
+        assert!(error.to_string().contains("cannot be enforced"));
+        assert!(!manager.is_applied());
+    }
+}

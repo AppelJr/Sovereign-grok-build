@@ -186,8 +186,11 @@ impl SandboxManager {
             applied: false,
         }
     }
-    /// Apply the sandbox to the current process. **Irreversible.**
-    /// Degrades gracefully if the platform doesn't support it.
+    /// Apply the requested sandbox to the current process. **Irreversible.**
+    ///
+    /// A requested non-off profile is a security requirement: unsupported
+    /// enforcement or an apply failure is returned as an error. Callers must
+    /// propagate this error and must not start an agent/session after failure.
     #[cfg(all(feature = "enforce", unix))]
     pub fn apply(&mut self, workspace: &Path) -> anyhow::Result<()> {
         if self.profile == ProfileName::Off {
@@ -205,16 +208,22 @@ impl SandboxManager {
         self.net_restricted = resolved.restrict_network;
         let support = Sandbox::support_info();
         if !support.is_supported {
-            tracing::warn!(
+            tracing::error!(
+                profile = %self.profile,
                 details = %support.details,
-                "Sandbox not supported on this platform, continuing without sandbox"
+                "Requested sandbox is unavailable; refusing to continue without enforcement"
             );
             self.logger.log(SandboxEvent::apply_failed(
                 &self.profile.to_string(),
                 workspace,
                 &support.details,
             ));
-            return Ok(());
+            let _ = self.logger.flush_to_disk();
+            anyhow::bail!(
+                "requested sandbox profile '{}' is unavailable: {}",
+                self.profile,
+                support.details
+            );
         }
         let caps = ProfileName::capability_set_from_profile(workspace, &resolved)?;
         resolved.deny = deny::effective_deny_paths(workspace, &resolved.deny);
@@ -235,28 +244,43 @@ impl SandboxManager {
                 Ok(())
             }
             Err(e) => {
-                tracing::warn!(
+                tracing::error!(
                     profile = %self.profile,
                     error = %e,
-                    "Sandbox could not be applied, continuing without sandbox"
+                    "Requested sandbox could not be applied; refusing to continue without enforcement"
                 );
                 self.logger.log(SandboxEvent::apply_failed(
                     &self.profile.to_string(),
                     workspace,
                     &e,
                 ));
-                Ok(())
+                let _ = self.logger.flush_to_disk();
+                Err(anyhow::anyhow!(
+                    "failed to apply requested sandbox profile '{}': {e}",
+                    self.profile
+                ))
             }
         }
     }
-    /// Stub when `enforce` feature is disabled; sandbox is not applied.
+    /// Refuse a requested sandbox when this build has no enforcement backend.
     #[cfg(not(all(feature = "enforce", unix)))]
-    pub fn apply(&mut self, _workspace: &Path) -> anyhow::Result<()> {
-        tracing::info!(
+    pub fn apply(&mut self, workspace: &Path) -> anyhow::Result<()> {
+        if self.profile == ProfileName::Off {
+            tracing::info!("Sandbox disabled (profile: off)");
+            return Ok(());
+        }
+        let reason = "sandbox enforcement is unavailable in this build (the 'enforce' feature is disabled or the target is unsupported)";
+        tracing::error!(
             profile = %self.profile,
-            "Sandbox enforcement unavailable (built without 'enforce' feature)"
+            "{reason}; refusing to continue without enforcement"
         );
-        Ok(())
+        self.logger.log(SandboxEvent::apply_failed(
+            &self.profile.to_string(),
+            workspace,
+            reason,
+        ));
+        let _ = self.logger.flush_to_disk();
+        anyhow::bail!("requested sandbox profile '{}' cannot be enforced: {reason}", self.profile)
     }
     /// Store globally for session-lifetime violation logging.
     pub fn install(self) {
@@ -1166,5 +1190,29 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+}
+
+
+#[cfg(test)]
+mod strict_apply_tests {
+    use super::*;
+
+    #[test]
+    fn off_profile_remains_an_explicit_no_sandbox_choice() {
+        let mut manager = SandboxManager::new(ProfileName::Off, Path::new("."));
+        assert!(manager.apply(Path::new(".")).is_ok());
+        assert!(!manager.is_applied());
+    }
+
+    #[cfg(not(all(feature = "enforce", unix)))]
+    #[test]
+    fn requested_profile_is_rejected_without_an_enforcement_backend() {
+        let mut manager = SandboxManager::new(ProfileName::ReadOnly, Path::new("."));
+        let error = manager.apply(Path::new(".")).expect_err(
+            "a requested sandbox must not silently degrade to an unsandboxed process",
+        );
+        assert!(error.to_string().contains("cannot be enforced"));
+        assert!(!manager.is_applied());
     }
 }
